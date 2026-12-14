@@ -10,7 +10,7 @@ binding = "bucket"
 bucket_name = "cloudflare-r2-oss"
 
 [vars]
-USERNAME = "admin"
+USERNAME = "jevil"
 
 [observability]
 enabled = true
