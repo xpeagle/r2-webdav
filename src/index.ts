@@ -1655,6 +1655,93 @@ function is_authorized(authorization_header: string, username: string, password:
 	return timingSafeEqual(header, expected);
 }
 
+// ---- Simple browser file-list page (added for Price) ----
+// Browsers (Accept: text/html) GETting a directory get an HTML listing;
+// WebDAV clients use PROPFIND and are unaffected. Auth already checked.
+function escape_html(text: string): string {
+	return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function format_size(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	const units = ['KB', 'MB', 'GB', 'TB'];
+	let value = bytes / 1024;
+	let i = 0;
+	while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+	return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+async function render_listing(request: Request, bucket: R2Bucket): Promise<Response | null> {
+	const url = new URL(request.url);
+	if (request.method !== 'GET') return null;
+	if (!(request.headers.get('Accept') ?? '').includes('text/html')) return null;
+	const path = decodeURIComponent(url.pathname);
+	if (!path.endsWith('/')) return null;
+	const prefix = path.replace(/^\//, '');
+
+	const folders: string[] = [];
+	const files: R2Object[] = [];
+	let cursor: string | undefined = undefined;
+	do {
+		const listed = await bucket.list({ prefix, delimiter: '/', cursor });
+		for (const p of listed.delimitedPrefixes) folders.push(p);
+		for (const o of listed.objects) {
+			if (o.key !== prefix) files.push(o);
+		}
+		cursor = listed.truncated ? listed.cursor : undefined;
+	} while (cursor);
+
+	folders.sort();
+	files.sort((a, b) => a.key.localeCompare(b.key));
+
+	const rows: string[] = [];
+	if (prefix) {
+		rows.push(`<tr><td><a href="../">📁 ..</a></td><td></td><td></td></tr>`);
+	}
+	for (const folder of folders) {
+		const name = folder.slice(prefix.length).replace(/\/$/, '');
+		rows.push(`<tr><td><a href="${encodeURIComponent(name)}/">📁 ${escape_html(name)}</a></td><td>文件夹</td><td></td></tr>`);
+	}
+	for (const file of files) {
+		const name = file.key.slice(prefix.length);
+		const modified = file.uploaded ? file.uploaded.toISOString().slice(0, 16).replace('T', ' ') : '';
+		rows.push(`<tr><td><a href="${encodeURIComponent(name)}">📄 ${escape_html(name)}</a></td><td>${format_size(file.size)}</td><td>${modified}</td></tr>`);
+	}
+	if (rows.length === 0) {
+		rows.push(`<tr><td colspan="3" style="color:#888">空文件夹</td></tr>`);
+	}
+
+	const title = prefix ? `/${prefix}` : '全部文件';
+	const html = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escape_html(title)} · WebDAV</title>
+<style>
+body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#1c2733}
+header{background:#12314a;color:#eaf2f8;padding:16px 24px}
+header h1{font-size:18px;margin:0;font-weight:600}
+header p{margin:4px 0 0;font-size:13px;color:#9fb8cc}
+main{max-width:900px;margin:24px auto;padding:0 16px}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+th,td{text-align:left;padding:11px 16px;font-size:14px;border-bottom:1px solid #edf0f3}
+th{color:#5b6b7a;font-weight:600;background:#fafbfc}
+td:nth-child(2),td:nth-child(3){color:#5b6b7a;white-space:nowrap}
+a{color:#1668b4;text-decoration:none}
+a:hover{text-decoration:underline}
+footer{max-width:900px;margin:12px auto 32px;padding:0 16px;font-size:12px;color:#8a97a5}
+@media(prefers-color-scheme:dark){body{background:#0c2233;color:#eaf2f8}table{background:#12314a}th{background:#0f2a40;color:#9fb8cc}td{border-bottom-color:#2a4a66}td:nth-child(2),td:nth-child(3){color:#9fb8cc}a{color:#7fb2e0}}
+</style></head><body>
+<header><h1>☁️ 云盘 R2 · WebDAV</h1><p>${escape_html(title)}</p></header>
+<main><table><thead><tr><th>名称</th><th>大小</th><th>修改时间 (UTC)</th></tr></thead>
+<tbody>${rows.join('\n')}</tbody></table></main>
+<footer>只读列表 · 上传/删除请用 WebDAV 客户端挂载，或打开网页网盘操作</footer>
+</body></html>`;
+
+	return new Response(html, {
+		headers: { 'Content-Type': 'text/html; charset=utf-8' },
+	});
+}
+
 export default {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
 		const { bucket } = env;
@@ -1671,7 +1758,8 @@ export default {
 			});
 		}
 
-		let response: Response = await dispatch_handler(request, bucket);
+		let response: Response =
+			(await render_listing(request, bucket)) ?? (await dispatch_handler(request, bucket));
 
 		// Set CORS headers
 		response.headers.set('Access-Control-Allow-Origin', request.headers.get('Origin') ?? '*');
